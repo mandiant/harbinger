@@ -13,22 +13,22 @@
 # limitations under the License.
 
 import contextlib
-import random
-import string
+import secrets
 from typing import ClassVar
 
 from fastapi import FastAPI
-from fastapi_users.exceptions import InvalidPasswordException
+from fastapi.security import OAuth2PasswordRequestForm
 from sqladmin import Admin, ModelView
 from sqladmin.authentication import AuthenticationBackend
 from starlette.requests import Request
+from starlette.responses import RedirectResponse, Response
 
 from harbinger import models
 from harbinger.config import get_settings
 from harbinger.crud import get_user_db
 from harbinger.database import database
 from harbinger.database.database import get_async_session
-from harbinger.database.users import auth_backend_cookie, get_user_manager
+from harbinger.database.users import get_redis_strategy, get_user_manager
 
 get_async_session_context = contextlib.asynccontextmanager(get_async_session)
 get_user_db_context = contextlib.asynccontextmanager(get_user_db)
@@ -39,7 +39,7 @@ settings = get_settings()
 
 
 def add_admin(app: FastAPI) -> None:
-    auth = AdminAuth("".join(random.choice(string.ascii_lowercase) for _ in range(100)))
+    auth = AdminAuth(secrets.token_urlsafe(64))
     admin = Admin(app, database.engine, base_url="/admin", authentication_backend=auth)
     admin.add_view(UserAdmin)
     admin.add_view(DomainAdmin)
@@ -76,49 +76,72 @@ def add_admin(app: FastAPI) -> None:
 class AdminAuth(AuthenticationBackend):
     async def login(self, request: Request) -> bool:
         form = await request.form()
-        username, password = form["username"], form["password"]
+        username = form.get("username")
+        password = form.get("password")
+        if (
+            not isinstance(username, str)
+            or not isinstance(password, str)
+            or not username
+            or not password
+            or "\x00" in username
+            or "\x00" in password
+        ):
+            return False
+
+        credentials = OAuth2PasswordRequestForm(username=username, password=password)
 
         async with get_async_session_context() as session:
             async with get_user_db_context(session) as user_db:
                 async with get_user_manager_context(user_db) as user_manager:
-                    user = await user_manager.get_by_email(str(username))
-
-                    if user:
-                        try:
-                            await user_manager.validate_password(
-                                str(password),
-                                user=user,
-                            )
-
-                            strat = auth_backend_cookie.get_strategy()
-                            result = await auth_backend_cookie.login(strat, user)  # type: ignore
-                            request.session.update(
-                                {
-                                    "fastapiusersauth": result.headers["set-cookie"].split("=")[1].split(" ")[0][:-1],
-                                },
-                            )
-
-                            return True
-                        except InvalidPasswordException:
-                            return False
-                    else:
+                    user = await user_manager.authenticate(credentials)
+                    if user is None or not user.is_active or not user.is_superuser:
                         return False
 
-    async def logout(self, request: Request) -> bool:
+                    strat = get_redis_strategy()
+                    prior_token = request.session.get("fastapiusersauth")
+                    if isinstance(prior_token, str) and prior_token:
+                        await strat.redis.delete(f"{strat.key_prefix}{prior_token}")
+                    request.session.clear()
+                    token = await strat.write_token(user)
+                    request.session.update({"fastapiusersauth": token})
+                    return True
+
+    async def logout(self, request: Request) -> Response | bool:
+        tokens = {
+            t
+            for t in (
+                request.session.get("fastapiusersauth"),
+                request.cookies.get("fastapiusersauth"),
+            )
+            if isinstance(t, str) and t
+        }
+        if tokens:
+            strat = get_redis_strategy()
+            for token in tokens:
+                await strat.redis.delete(f"{strat.key_prefix}{token}")
         request.session.clear()
-        return True
+        response = RedirectResponse(request.url_for("admin:login"), status_code=302)
+        if "fastapiusersauth" in request.cookies:
+            response.delete_cookie("fastapiusersauth")
+        return response
 
     async def authenticate(self, request: Request) -> bool:
-        cookie = request.cookies.get("fastapiusersauth")
-        if not cookie:
-            cookie = request.session.get("fastapiusersauth")
+        candidates = (
+            request.session.get("fastapiusersauth"),
+            request.cookies.get("fastapiusersauth"),
+        )
+        tokens = [t for t in candidates if isinstance(t, str) and t]
+        if not tokens:
+            return False
+
         async with get_async_session_context() as session:
             async with get_user_db_context(session) as user_db:
                 async with get_user_manager_context(user_db) as user_manager:
-                    strat = auth_backend_cookie.get_strategy()
-                    res = await strat.read_token(cookie, user_manager)  # type: ignore
-                    if res:
-                        return True
+                    strat = get_redis_strategy()
+                    for token in tokens:
+                        user = await strat.read_token(token, user_manager)
+                        if user is not None and user.is_active and user.is_superuser:
+                            return True
         return False
 
 
