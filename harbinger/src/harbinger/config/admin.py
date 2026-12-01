@@ -21,6 +21,7 @@ from fastapi.security import OAuth2PasswordRequestForm
 from sqladmin import Admin, ModelView
 from sqladmin.authentication import AuthenticationBackend
 from starlette.requests import Request
+from starlette.responses import RedirectResponse, Response
 
 from harbinger import models
 from harbinger.config import get_settings
@@ -97,17 +98,32 @@ class AdminAuth(AuthenticationBackend):
                         return False
 
                     strat = get_redis_strategy()
+                    prior_token = request.session.get("fastapiusersauth")
+                    if isinstance(prior_token, str) and prior_token:
+                        await strat.redis.delete(f"{strat.key_prefix}{prior_token}")
+                    request.session.clear()
                     token = await strat.write_token(user)
                     request.session.update({"fastapiusersauth": token})
                     return True
 
-    async def logout(self, request: Request) -> bool:
-        token = request.session.get("fastapiusersauth")
-        if isinstance(token, str) and token:
+    async def logout(self, request: Request) -> Response | bool:
+        tokens = {
+            t
+            for t in (
+                request.session.get("fastapiusersauth"),
+                request.cookies.get("fastapiusersauth"),
+            )
+            if isinstance(t, str) and t
+        }
+        if tokens:
             strat = get_redis_strategy()
-            await strat.redis.delete(f"{strat.key_prefix}{token}")
+            for token in tokens:
+                await strat.redis.delete(f"{strat.key_prefix}{token}")
         request.session.clear()
-        return True
+        response = RedirectResponse(request.url_for("admin:login"), status_code=302)
+        if "fastapiusersauth" in request.cookies:
+            response.delete_cookie("fastapiusersauth")
+        return response
 
     async def authenticate(self, request: Request) -> bool:
         candidates = (

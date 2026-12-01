@@ -80,7 +80,7 @@ async def admin_test_env(
     user_manager = UserManager(user_db)
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
+    async with httpx.AsyncClient(transport=transport, base_url="https://test") as http_client:
         yield http_client, user_manager, strategy
 
     app.dependency_overrides.pop(get_db, None)
@@ -196,6 +196,7 @@ async def test_admin_requires_active_superuser_on_login_and_cookie_auth(
         data={"username": regular_email, "password": password},
     )
     assert auth_login.status_code == 204
+    assert client.cookies.get("fastapiusersauth")
     reg_admin_get = await client.get("/admin/")
     assert reg_admin_get.status_code == 302
     assert "/admin/login" in reg_admin_get.headers["location"]
@@ -257,6 +258,51 @@ async def test_admin_allows_valid_active_superuser_and_logs_out(
 
     # Even replaying the captured pre-logout session cookie must fail after server-side token revocation
     client.cookies.set("session", captured_session_cookie)
+    after_logout = await client.get("/admin/")
+    assert after_logout.status_code == 302
+    assert "/admin/login" in after_logout.headers["location"]
+
+
+@pytest.mark.asyncio
+async def test_admin_cookie_auth_superuser_and_logout_revocation(
+    admin_test_env: tuple[httpx.AsyncClient, UserManager, RedisStrategy],
+):
+    """Verifies harbinger_create_user defaults (is_verified=False) and /auth/login cookie logout."""
+    client, user_manager, strategy = admin_test_env
+    password = "CorrectHorse!Battery9Staple"
+    admin_email = "cli-admin@victim.example"
+    await user_manager.create(
+        schemas.UserCreate(
+            email=admin_email,
+            password=password,
+            is_active=True,
+            is_superuser=True,
+            is_verified=False,
+        ),
+    )
+
+    keys_baseline = set(await strategy.redis.keys(f"{strategy.key_prefix}*"))
+
+    auth_login = await client.post(
+        "/auth/login",
+        data={"username": admin_email, "password": password},
+    )
+    assert auth_login.status_code == 204
+    captured_cookie = client.cookies.get("fastapiusersauth")
+    assert captured_cookie
+
+    index_resp = await client.get("/admin/")
+    assert index_resp.status_code == 200
+
+    logout_resp = await client.get("/admin/logout")
+    assert logout_resp.status_code == 302
+    assert "/admin/login" in logout_resp.headers["location"]
+
+    keys_after_logout = set(await strategy.redis.keys(f"{strategy.key_prefix}*"))
+    assert keys_after_logout == keys_baseline
+
+    # Replaying the captured /auth/login cookie must also fail after /admin/logout
+    client.cookies.set("fastapiusersauth", captured_cookie)
     after_logout = await client.get("/admin/")
     assert after_logout.status_code == 302
     assert "/admin/login" in after_logout.headers["location"]
