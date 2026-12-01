@@ -1,5 +1,10 @@
 # Harbinger
 
+> [!IMPORTANT]
+> **[ARCHIVED] Harbinger Deprecation Notice**
+>
+> This project has been archived and is no longer under active maintenance. It constitutes a historical record of the codebase as it existed on December 1, 2026. While the codebase remains accessible for reference, further contributions and ongoing support will not be provided.
+
 Connecting the different components of red teaming. This project integrates multiple components commonly used in red teaming and makes it easier to perform actions, log output and parse files.
 
 ## Features
